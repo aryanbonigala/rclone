@@ -45,9 +45,14 @@ type March struct {
 	NoCheckDest            bool            // transfer all objects regardless without checking dst
 	NoUnicodeNormalization bool            // don't normalize unicode characters in filenames
 	NoProcessDstOnly       bool            // if set, when source listing finishes, cancel the dst listing
+	// DstRenamed is optional. It is called with the remote of a dst
+	// directory after Callback.Match and should return its new remote
+	// and true if Match renamed it.
+	DstRenamed func(remote string) (newRemote string, renamed bool)
 	// internal state
 	srcListDir   listDirFn // function to call to list a directory in the src
 	dstListDir   listDirFn // function to call to list a directory in the dst
+	dstListNow   listDirFn // as dstListDir but never uses a listing made earlier
 	transforms   []matchTransformFn
 	newObjectSem *semaphore.Weighted // make sure we don't call too many NewObjects simultaneously
 }
@@ -69,6 +74,7 @@ func (m *March) init(ctx context.Context) {
 	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, m.srcKey)
 	if !m.NoTraverse {
 		m.dstListDir = m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey)
+		m.dstListNow = m.makeListDirNow(m.Fdst, m.DstIncludeAll, m.dstKey)
 	}
 	// Now create the matching transform
 	// ..normalise the UTF8 first
@@ -121,6 +127,15 @@ func (m *March) dstKey(entry fs.DirEntry) string {
 	return m.srcOrDstKey(entry, false)
 }
 
+// makeListDirNow constructs a listing function for the given fs which
+// lists each directory when it is called.
+func (m *March) makeListDirNow(f fs.Fs, includeAll bool, keyFn list.KeyFn) listDirFn {
+	return func(ctx context.Context, dir string, callback fs.ListRCallback) (err error) {
+		dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
+		return list.DirSortedFn(dirCtx, f, includeAll, dir, callback, keyFn)
+	}
+}
+
 // makeListDir constructs a listing function for the given fs
 // and includeAll flags for marching through the file system.
 //
@@ -134,10 +149,7 @@ func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn
 	fi := filter.GetConfig(ctx)
 	if !(ci.UseListR && f.Features().ListR != nil) && // !--fast-list active and
 		!(ci.NoTraverse && fi.HaveFilesFrom()) { // !(--files-from and --no-traverse)
-		return func(ctx context.Context, dir string, callback fs.ListRCallback) (err error) {
-			dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
-			return list.DirSortedFn(dirCtx, f, includeAll, dir, callback, keyFn)
-		}
+		return m.makeListDirNow(f, includeAll, keyFn)
 	}
 
 	// This returns a closure for use when --fast-list is active or for when
@@ -187,6 +199,7 @@ type listDirJob struct {
 	dstDepth  int
 	noSrc     bool
 	noDst     bool
+	dstMoved  bool // dst is in a renamed directory so isn't in any earlier listing
 }
 
 // Run starts the matching process off
@@ -433,8 +446,12 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 	startedDst := false
 	if !m.NoTraverse && !job.noDst {
 		startedDst = true
+		dstListDir := m.dstListDir
+		if job.dstMoved {
+			dstListDir = m.dstListNow
+		}
 		wg.Go(func() {
-			dstListErr = m.dstListDir(dstCtx, job.dstRemote, func(entries fs.DirEntries) error {
+			dstListErr = dstListDir(dstCtx, job.dstRemote, func(entries fs.DirEntries) error {
 				for _, entry := range entries {
 					select {
 					case <-dstCtx.Done():
@@ -553,16 +570,24 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 				dstRemote: dst.Remote(),
 				dstDepth:  job.dstDepth - 1,
 				noSrc:     true,
+				dstMoved:  job.dstMoved,
 			})
 		}
 	}, func(dst, src fs.DirEntry) {
 		recurse := m.Callback.Match(m.Ctx, dst, src)
 		if recurse && job.srcDepth > 0 && job.dstDepth > 0 {
+			dstRemote, dstMoved := dst.Remote(), job.dstMoved
+			if m.DstRenamed != nil {
+				if remote, renamed := m.DstRenamed(dstRemote); renamed {
+					dstRemote, dstMoved = remote, true
+				}
+			}
 			jobs = append(jobs, listDirJob{
 				srcRemote: src.Remote(),
-				dstRemote: dst.Remote(),
+				dstRemote: dstRemote,
 				srcDepth:  job.srcDepth - 1,
 				dstDepth:  job.dstDepth - 1,
+				dstMoved:  dstMoved,
 			})
 		}
 	})

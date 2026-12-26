@@ -98,6 +98,7 @@ type syncCopyMove struct {
 	setDirModTimesMaxLevel int                    // max level of the directories to set
 	modifiedDirs           map[string]struct{}    // dirs with changed contents (if s.setDirModTimeAfter)
 	allowOverlap           bool                   // whether we allow src and dst to overlap (i.e. for convmv)
+	fixedCaseDirs          sync.Map               // dst directories renamed by --fix-case, old remote to new remote
 }
 
 // For keeping track of delayed modtime sets
@@ -820,6 +821,7 @@ func (s *syncCopyMove) run() error {
 		NoCheckDest:            s.noCheckDest,
 		NoUnicodeNormalization: s.noUnicodeNormalization,
 		NoProcessDstOnly:       s.deleteMode == fs.DeleteModeOff && !s.usingLogger,
+		DstRenamed:             s.fixedCaseDir,
 	}
 	s.processError(m.Run(s.ctx))
 
@@ -1074,7 +1076,15 @@ func (s *syncCopyMove) setDelayedDirModTimes(ctx context.Context) error {
 			if gCtx.Err() != nil {
 				break
 			}
-			if _, ok := s.modifiedDirs[item.dir]; !ok {
+			_, modified := s.modifiedDirs[item.dir]
+			if newDir, renamed := s.fixedCaseDir(item.dir); renamed {
+				// item.dst still has the old name so use the new one
+				item.dst, item.dir = nil, newDir
+				if _, ok := s.modifiedDirs[newDir]; ok {
+					modified = true
+				}
+			}
+			if !modified {
 				continue
 			}
 			if !s.copyEmptySrcDirs {
@@ -1163,6 +1173,15 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 	return false
 }
 
+// fixedCaseDir returns the new remote of the dst directory if --fix-case renamed it
+func (s *syncCopyMove) fixedCaseDir(remote string) (newRemote string, renamed bool) {
+	value, renamed := s.fixedCaseDirs.Load(remote)
+	if !renamed {
+		return "", false
+	}
+	return value.(string), true
+}
+
 // Match is called when src and dst are present, so sync src to dst
 func (s *syncCopyMove) Match(ctx context.Context, dst, src fs.DirEntry) (recurse bool) {
 	switch srcX := src.(type) {
@@ -1199,15 +1218,18 @@ func (s *syncCopyMove) Match(ctx context.Context, dst, src fs.DirEntry) (recurse
 			// Create the directory and make sure the Metadata/ModTime is correct
 			s.copyDirMetadata(s.ctx, s.fdst, dstX, "", srcX)
 
-			if s.ci.FixCase && !s.ci.Immutable && src.Remote() != dst.Remote() {
+			if s.ci.FixCase && !s.ci.Immutable && src.Remote() != dst.Remote() && !operations.SkipDestructive(ctx, dst, "rename to fix case") {
 				// Fix case for case insensitive filesystems
 				// Fix each dir before recursing into subdirs and files
-				err := operations.DirMoveCaseInsensitive(s.ctx, s.fdst, dst.Remote(), src.Remote())
+				moveCtx, moveCi := fs.AddConfig(s.ctx)
+				moveCi.Interactive = false // already asked above
+				err := operations.DirMoveCaseInsensitive(moveCtx, s.fdst, dst.Remote(), src.Remote())
 				if err != nil {
 					fs.ErrorfCtx(ctx, dst, "Error while attempting to rename to %s: %v", src.Remote(), err)
 					s.processError(err)
 				} else {
 					fs.InfofCtx(ctx, dst, "Fixed case by renaming to: %s", src.Remote())
+					s.fixedCaseDirs.Store(dst.Remote(), src.Remote())
 				}
 			}
 

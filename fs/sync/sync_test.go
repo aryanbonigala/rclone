@@ -2714,6 +2714,48 @@ func TestFixCase(t *testing.T) {
 	r.CheckRemoteItems(t, file1a, file1b, file1c, file1d)
 }
 
+// Test --fix-case doesn't lose track of what is in a directory it renames
+func TestFixCaseDirectoryContents(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+
+	if r.Fremote.Features().CaseInsensitive {
+		t.Skip("Skipping test as remote is case insensitive")
+	}
+	if !operations.CanServerSideMove(r.Fremote) {
+		t.Skip("Skipping test as remote does not support server-side move or copy")
+	}
+
+	ci.FixCase = true
+	ci.IgnoreCaseSync = true
+	ci.BackupDir = r.FremoteName + "/backup"
+	fremote, err := fs.NewFs(ctx, r.FremoteName+"/dst")
+	require.NoError(t, err)
+
+	file1 := r.WriteFile("dir/changed", "new contents", t1)
+	file2 := r.WriteFile("dir/same", "same", t1)
+	file3 := r.WriteFile("dir/subdir/changed", "new contents too", t1)
+	r.WriteObject(ctx, "dst/DIR/changed", "old", t2)
+	r.WriteObject(ctx, "dst/DIR/same", "same", t1)
+	r.WriteObject(ctx, "dst/DIR/extra", "extra", t1)
+	r.WriteObject(ctx, "dst/DIR/SUBDIR/changed", "older", t2)
+
+	accounting.GlobalStats().ResetCounters()
+	err = Sync(ctx, fremote, r.Flocal, false)
+	require.NoError(t, err)
+	fstest.CheckItems(t, fremote, file1, file2, file3)
+
+	// Only what was replaced or deleted should be in the backup directory
+	fbackup, err := fs.NewFs(ctx, ci.BackupDir)
+	require.NoError(t, err)
+	fstest.CheckItems(t, fbackup,
+		fstest.NewItem("dir/changed", "old", t2),
+		fstest.NewItem("dir/extra", "extra", t1),
+		fstest.NewItem("dir/subdir/changed", "older", t2),
+	)
+}
+
 // Test that aborting on --max-transfer works
 func TestMaxTransfer(t *testing.T) {
 	ctx := context.Background()
